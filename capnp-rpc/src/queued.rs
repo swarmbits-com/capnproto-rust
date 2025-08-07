@@ -26,8 +26,7 @@ use capnp::Error;
 
 use futures::{Future, FutureExt, TryFutureExt};
 
-use std::rc::{Weak};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::attach::Attach;
 use crate::sender_queue::SenderQueue;

@@ -26,9 +26,7 @@ use capnp::capability::Promise;
 use capnp::message::ReaderOptions;
 use futures::channel::oneshot;
 use futures::{AsyncRead, AsyncWrite, FutureExt, TryFutureExt};
-
-use std::cell::RefCell;
-use std::rc::{Rc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 pub type VatId = crate::rpc_twoparty_capnp::Side;
 
@@ -50,7 +48,7 @@ impl crate::IncomingMessage for IncomingMessage {
 
 struct OutgoingMessage {
     message: ::capnp::message::Builder<::capnp::message::HeapAllocator>,
-    sender: ::capnp_futures::Sender<Rc<::capnp::message::Builder<::capnp::message::HeapAllocator>>>,
+    sender: ::capnp_futures::Sender<Arc<::capnp::message::Builder<::capnp::message::HeapAllocator>>>,
 }
 
 impl crate::OutgoingMessage for OutgoingMessage {
@@ -66,14 +64,14 @@ impl crate::OutgoingMessage for OutgoingMessage {
         self: Box<Self>,
     ) -> (
         Promise<(), ::capnp::Error>,
-        Rc<::capnp::message::Builder<::capnp::message::HeapAllocator>>,
+        Arc<::capnp::message::Builder<::capnp::message::HeapAllocator>>,
     ) {
         let tmp = *self;
         let Self {
             message,
             mut sender,
         } = tmp;
-        let m = Rc::new(message);
+        let m = Arc::new(message);
         (
             Promise::from_future(sender.send(m.clone()).map_ok(|_| ())),
             m,
@@ -93,8 +91,8 @@ struct ConnectionInner<T>
 where
     T: AsyncRead + 'static,
 {
-    input_stream: Rc<RefCell<Option<T>>>,
-    sender: ::capnp_futures::Sender<Rc<::capnp::message::Builder<::capnp::message::HeapAllocator>>>,
+    input_stream: Arc<Mutex<Option<T>>>,
+    sender: ::capnp_futures::Sender<Arc<::capnp::message::Builder<::capnp::message::HeapAllocator>>>,
     side: crate::rpc_twoparty_capnp::Side,
     receive_options: ReaderOptions,
     on_disconnect_fulfiller: Option<oneshot::Sender<()>>,
@@ -105,7 +103,7 @@ struct Connection<T>
 where
     T: AsyncRead + 'static,
 {
-    inner: Rc<RefCell<ConnectionInner<T>>>,
+    inner: Arc<Mutex<ConnectionInner<T>>>,
 }
 
 impl<T> Drop for ConnectionInner<T>
@@ -129,15 +127,15 @@ where
     fn new(
         input_stream: T,
         sender: ::capnp_futures::Sender<
-            Rc<::capnp::message::Builder<::capnp::message::HeapAllocator>>,
+            Arc<::capnp::message::Builder<::capnp::message::HeapAllocator>>,
         >,
         side: crate::rpc_twoparty_capnp::Side,
         receive_options: ReaderOptions,
         on_disconnect_fulfiller: oneshot::Sender<()>,
     ) -> Self {
         Self {
-            inner: Rc::new(RefCell::new(ConnectionInner {
-                input_stream: Rc::new(RefCell::new(Some(input_stream))),
+            inner: Arc::new(Mutex::new(ConnectionInner {
+                input_stream: Arc::new(Mutex::new(Some(input_stream))),
                 sender,
                 side,
                 receive_options,
@@ -153,7 +151,7 @@ where
     T: AsyncRead + Unpin,
 {
     fn get_peer_vat_id(&self) -> crate::rpc_twoparty_capnp::Side {
-        self.inner.borrow().side
+        self.inner.lock().unwrap().side
     }
 
     fn new_outgoing_message(
@@ -165,16 +163,16 @@ where
         );
         Box::new(OutgoingMessage {
             message,
-            sender: self.inner.borrow().sender.clone(),
+            sender: self.inner.lock().unwrap().sender.clone(),
         })
     }
 
     fn receive_incoming_message(
         &mut self,
     ) -> Promise<Option<Box<dyn crate::IncomingMessage + 'static>>, ::capnp::Error> {
-        let inner = self.inner.borrow_mut();
+        let inner = self.inner.lock().unwrap();
 
-        let maybe_input_stream = inner.input_stream.borrow_mut().take();
+        let maybe_input_stream = inner.input_stream.lock().unwrap().take();
         let return_it_here = inner.input_stream.clone();
         match maybe_input_stream {
             Some(mut s) => {
@@ -183,7 +181,7 @@ where
                     let maybe_message =
                         ::capnp_futures::serialize::try_read_message(&mut s, receive_options)
                             .await?;
-                    *return_it_here.borrow_mut() = Some(s);
+                    *return_it_here.lock().unwrap() = Some(s);
                     Ok(maybe_message.map(|message| {
                         Box::new(IncomingMessage::new(message)) as Box<dyn crate::IncomingMessage>
                     }))
@@ -200,13 +198,13 @@ where
 
     fn new_stream(&mut self) -> (Box<dyn crate::FlowController>, Promise<(), capnp::Error>) {
         let (fc, f) = crate::flow_control::FixedWindowFlowController::new(
-            self.inner.borrow().window_size_in_bytes,
+            self.inner.lock().unwrap().window_size_in_bytes,
         );
         (Box::new(fc), f)
     }
 
     fn shutdown(&mut self, result: ::capnp::Result<()>) -> Promise<(), ::capnp::Error> {
-        Promise::from_future(self.inner.borrow_mut().sender.terminate(result))
+        Promise::from_future(self.inner.lock().unwrap().sender.terminate(result))
     }
 }
 
@@ -219,7 +217,7 @@ where
     connection: Option<Connection<T>>,
 
     // connection handle that we will return on connect()
-    weak_connection_inner: Weak<RefCell<ConnectionInner<T>>>,
+    weak_connection_inner: Weak<Mutex<ConnectionInner<T>>>,
 
     execution_driver: futures::future::Shared<Promise<(), ::capnp::Error>>,
     side: crate::rpc_twoparty_capnp::Side,
@@ -270,7 +268,7 @@ where
         };
 
         let connection = Connection::new(input_stream, sender, side, receive_options, fulfiller);
-        let weak_inner = Rc::downgrade(&connection.inner);
+        let weak_inner = Arc::downgrade(&connection.inner);
         Self {
             connection: Some(connection),
             weak_connection_inner: weak_inner,
@@ -283,7 +281,7 @@ where
     /// on this connection.
     pub fn set_window_size(&mut self, window_size: usize) {
         if let Some(ref mut conn) = self.connection {
-            conn.inner.borrow_mut().window_size_in_bytes = window_size;
+            conn.inner.lock().unwrap().window_size_in_bytes = window_size;
         }
     }
 }

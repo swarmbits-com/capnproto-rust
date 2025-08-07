@@ -63,9 +63,8 @@ use capnp::private::capability::ClientHook;
 use capnp::Error;
 use futures::channel::oneshot;
 use futures::{Future, FutureExt, TryFutureExt};
-use std::cell::RefCell;
 use std::pin::Pin;
-use std::rc::{Rc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 
 pub use crate::rpc::Disconnector;
@@ -128,7 +127,7 @@ pub trait OutgoingMessage {
         self: Box<Self>,
     ) -> (
         Promise<(), Error>,
-        Rc<message::Builder<message::HeapAllocator>>,
+        Arc<message::Builder<message::HeapAllocator>>,
     );
 
     /// Takes the inner message out of `self`.
@@ -242,7 +241,7 @@ where
 
     // XXX To handle three or more party networks, this should be a map from connection pointers
     // to connection states.
-    connection_state: Rc<RefCell<Option<Rc<rpc::ConnectionState<VatId>>>>>,
+    connection_state: Arc<Mutex<Option<Arc<rpc::ConnectionState<VatId>>>>>,
 
     tasks: TaskSet<Error>,
     handle: crate::task_set::TaskSetHandle<Error>,
@@ -281,7 +280,7 @@ impl<VatId> RpcSystem<VatId> {
         let mut result = Self {
             network,
             bootstrap_cap,
-            connection_state: Rc::new(RefCell::new(None)),
+            connection_state: Arc::new(Mutex::new(None)),
 
             tasks,
             handle: handle.clone(),
@@ -327,13 +326,13 @@ impl<VatId> RpcSystem<VatId> {
     // spawning any background tasks onto `handle`. Returns the resulting value
     // held in `connection_state_ref`.
     fn get_connection_state(
-        connection_state_ref: &Rc<RefCell<Option<Rc<rpc::ConnectionState<VatId>>>>>,
+        connection_state_ref: &Arc<Mutex<Option<Arc<rpc::ConnectionState<VatId>>>>>,
         bootstrap_cap: Box<dyn ClientHook>,
         connection: Box<dyn crate::Connection<VatId>>,
         mut handle: crate::task_set::TaskSetHandle<Error>,
-    ) -> Rc<rpc::ConnectionState<VatId>> {
+    ) -> Arc<rpc::ConnectionState<VatId>> {
         // TODO this needs to be updated once we allow more general VatNetworks.
-        let (tasks, result) = match *connection_state_ref.borrow() {
+        let (tasks, result) = match *connection_state_ref.lock().unwrap() {
             Some(ref connection_state) => {
                 // return early.
                 return connection_state.clone();
@@ -343,7 +342,7 @@ impl<VatId> RpcSystem<VatId> {
                     oneshot::channel::<Promise<(), Error>>();
                 let connection_state_ref1 = connection_state_ref.clone();
                 handle.add(on_disconnect_promise.then(move |shutdown_promise| {
-                    *connection_state_ref1.borrow_mut() = None;
+                    *connection_state_ref1.lock().unwrap() = None;
                     match shutdown_promise {
                         Ok(s) => s,
                         Err(e) => Promise::err(Error::failed(format!("{e}"))),
@@ -352,7 +351,7 @@ impl<VatId> RpcSystem<VatId> {
                 rpc::ConnectionState::new(bootstrap_cap, connection, on_disconnect_fulfiller)
             }
         };
-        *connection_state_ref.borrow_mut() = Some(result.clone());
+        *connection_state_ref.lock().unwrap() = Some(result.clone());
         handle.add(tasks);
         result
     }
@@ -394,7 +393,7 @@ pub struct CapabilityServerSet<S, C>
 where
     C: capnp::capability::FromServer<S>,
 {
-    caps: std::collections::HashMap<usize, Weak<RefCell<C::Dispatch>>>,
+    caps: std::collections::HashMap<usize, Weak<Mutex<C::Dispatch>>>,
 }
 
 impl<S, C> Default for CapabilityServerSet<S, C>
@@ -419,15 +418,15 @@ where
     /// Adds a new capability to the set and returns a client backed by it.
     pub fn new_client(&mut self, s: S) -> C {
         let dispatch = <C as capnp::capability::FromServer<S>>::from_server(s);
-        let wrapped = Rc::new(RefCell::new(dispatch));
-        let ptr = wrapped.as_ptr() as usize;
-        self.caps.insert(ptr, Rc::downgrade(&wrapped));
+        let wrapped = Arc::new(Mutex::new(dispatch));
+        let ptr = Arc::as_ptr(&wrapped) as usize;
+        self.caps.insert(ptr, Arc::downgrade(&wrapped));
         capnp::capability::FromClientHook::new(Box::new(local::Client::from_rc(wrapped)))
     }
 
     /// Looks up a capability and returns its underlying server object, if found.
     /// Fully resolves the capability before looking it up.
-    pub async fn get_local_server(&self, client: &C) -> Option<Rc<RefCell<C::Dispatch>>>
+    pub async fn get_local_server(&self, client: &C) -> Option<Arc<Mutex<C::Dispatch>>>
     where
         C: capnp::capability::FromClientHook,
     {
@@ -445,7 +444,7 @@ where
     /// to call `get_resolved_cap()` before calling this. The advantage of this method
     /// over `get_local_server()` is that this one is synchronous and borrows `self`
     /// over a shorter span (which can be very important if `self` is inside a `RefCell`).
-    pub fn get_local_server_of_resolved(&self, client: &C) -> Option<Rc<RefCell<C::Dispatch>>>
+    pub fn get_local_server_of_resolved(&self, client: &C) -> Option<Arc<Mutex<C::Dispatch>>>
     where
         C: capnp::capability::FromClientHook,
     {
@@ -470,7 +469,7 @@ where
     T: ::capnp::capability::FromClientHook,
 {
     let mut queued_client = crate::queued::Client::new(None);
-    let weak_client = Rc::downgrade(&queued_client.inner);
+    let weak_client = Arc::downgrade(&queued_client.inner);
 
     queued_client.drive(client_future.then(move |r| {
         if let Some(queued_inner) = weak_client.upgrade() {

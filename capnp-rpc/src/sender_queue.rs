@@ -22,8 +22,7 @@
 use futures::channel::oneshot;
 use futures::{FutureExt, TryFutureExt};
 
-use std::rc::{Weak};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use capnp::capability::Promise;
 use capnp::Error;
