@@ -1,7 +1,5 @@
-use std::cell::RefCell;
 use std::marker::PhantomData;
-use std::rc::Rc;
-
+use std::sync::{Arc, Mutex};
 use capnp::capability::{FromClientHook, Promise};
 use capnp::private::capability::{ClientHook, RequestHook};
 use futures::TryFutureExt;
@@ -83,7 +81,7 @@ where
 }
 
 struct Client<F, C> {
-    inner: Rc<RefCell<ClientInner<F, C>>>,
+    inner: Arc<Mutex<ClientInner<F, C>>>,
 }
 
 impl<F, C> Client<F, C>
@@ -95,7 +93,7 @@ where
 {
     pub fn new(connect: F) -> Client<F, C> {
         Client {
-            inner: Rc::new(RefCell::new(ClientInner {
+            inner: Arc::new(Mutex::new(ClientInner {
                 connect,
                 generation: 0,
                 current: None,
@@ -105,17 +103,17 @@ where
     }
 
     pub fn get_current(&self) -> Box<dyn ClientHook> {
-        self.inner.borrow_mut().get_current()
+        self.inner.lock().unwrap().get_current()
     }
 
     fn wrap<T: 'static>(&self, promise: Promise<T, capnp::Error>) -> Promise<T, capnp::Error> {
         let c = self.clone();
-        let generation = self.inner.borrow().generation;
+        let generation = self.inner.lock().unwrap().generation;
         Promise::from_future(promise.map_err(move |err| {
             if err.kind == capnp::ErrorKind::Disconnected
-                && generation == c.inner.borrow().generation
+                && generation == c.inner.lock().unwrap().generation
             {
-                let mut inner = c.inner.borrow_mut();
+                let mut inner = c.inner.lock().unwrap();
                 inner.generation = generation + 1;
                 match (inner.connect)() {
                     Ok(hook) => inner.current = Some(hook.into_client_hook()),
@@ -138,7 +136,7 @@ where
     }
 
     fn set_target(&self, target: C) {
-        self.inner.borrow_mut().current = Some(target.into_client_hook());
+        self.inner.lock().unwrap().current = Some(target.into_client_hook());
     }
 }
 

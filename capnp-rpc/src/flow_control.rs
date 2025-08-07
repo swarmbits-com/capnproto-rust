@@ -1,10 +1,10 @@
+use std::sync::{Arc, Mutex};
+
 use capnp::capability::Promise;
 use capnp::Error;
 
 use futures::channel::oneshot;
 use futures::TryFutureExt;
-use std::cell::RefCell;
-use std::rc::Rc;
 
 use crate::task_set::{TaskReaper, TaskSet, TaskSetHandle};
 
@@ -35,17 +35,17 @@ impl FixedWindowFlowControllerInner {
 }
 
 pub struct FixedWindowFlowController {
-    inner: Rc<RefCell<FixedWindowFlowControllerInner>>,
+    inner: Arc<Mutex<FixedWindowFlowControllerInner>>,
     tasks: TaskSetHandle<Error>,
 }
 
 struct Reaper {
-    inner: Rc<RefCell<FixedWindowFlowControllerInner>>,
+    inner: Arc<Mutex<FixedWindowFlowControllerInner>>,
 }
 
 impl TaskReaper<Error> for Reaper {
     fn task_failed(&mut self, error: Error) {
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.inner.lock().unwrap();
         if let State::Running(ref mut blocked_sends) = &mut inner.state {
             for s in std::mem::take(blocked_sends) {
                 let _ = s.send(Err(error.clone()));
@@ -64,7 +64,7 @@ impl FixedWindowFlowController {
             state: State::Running(vec![]),
             empty_fulfiller: None,
         };
-        let inner = Rc::new(RefCell::new(inner));
+        let inner = Arc::new(Mutex::new(inner));
         let (tasks, task_future) = TaskSet::new(Box::new(Reaper {
             inner: inner.clone(),
         }));
@@ -80,7 +80,7 @@ impl crate::FlowController for FixedWindowFlowController {
     ) -> Promise<(), Error> {
         let size = message.size_in_words() * 8;
         {
-            let mut inner = self.inner.borrow_mut();
+            let mut inner = self.inner.lock().unwrap();
             let prev_max_size = inner.max_message_size;
             inner.max_message_size = usize::max(size, prev_max_size);
 
@@ -93,7 +93,7 @@ impl crate::FlowController for FixedWindowFlowController {
         let mut tasks = self.tasks.clone();
         self.tasks.add(async move {
             ack.await?;
-            let mut inner = inner.borrow_mut();
+            let mut inner = inner.lock().unwrap();
             inner.in_flight -= size;
             let is_ready = inner.is_ready();
             match inner.state {
@@ -122,7 +122,7 @@ impl crate::FlowController for FixedWindowFlowController {
             Ok(())
         });
 
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.inner.lock().unwrap();
         let is_ready = inner.is_ready();
         match inner.state {
             State::Running(ref mut blocked_sends) => {
@@ -144,7 +144,7 @@ impl crate::FlowController for FixedWindowFlowController {
     }
 
     fn wait_all_acked(&mut self) -> Promise<(), Error> {
-        let mut inner = self.inner.borrow_mut();
+        let mut inner = self.inner.lock().unwrap();
         if let State::Running(ref blocked_sends) = inner.state {
             if !blocked_sends.is_empty() {
                 let (snd, rcv) = oneshot::channel();

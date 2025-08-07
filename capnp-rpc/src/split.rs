@@ -19,10 +19,9 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 // THE SOFTWARE.
 
-use futures::{Future, FutureExt};
+use std::sync::{Arc, Mutex};
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use futures::{Future, FutureExt};
 
 pub fn split<F, T1, T2, E>(
     f: F,
@@ -37,13 +36,13 @@ where
     let shared = f
         .map(|r| {
             let (v1, v2) = r?;
-            Ok(Rc::new(RefCell::new((Some(v1), Some(v2)))))
+            Ok(Arc::new(Mutex::new((Some(v1), Some(v2)))))
         })
         .shared();
     (
         shared
             .clone()
-            .map(|r| Ok::<T1, E>(r?.borrow_mut().0.take().unwrap())),
-        shared.map(|r| Ok::<T2, E>(r?.borrow_mut().1.take().unwrap())),
+            .map(|r| Ok::<T1, E>(r?.lock().unwrap().0.take().unwrap())),
+        shared.map(|r| Ok::<T2, E>(r?.lock().unwrap().1.take().unwrap())),
     )
 }

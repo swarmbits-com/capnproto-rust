@@ -22,10 +22,8 @@ use futures::channel::{mpsc, oneshot};
 use futures::stream::FuturesUnordered;
 use futures::{Future, FutureExt, Stream};
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-
-use std::cell::RefCell;
-use std::rc::Rc;
 
 enum EnqueuedTask<E> {
     Task(Pin<Box<dyn Future<Output = Result<(), E>>>>),
@@ -64,7 +62,7 @@ pub struct TaskSet<E> {
     enqueued: Option<mpsc::UnboundedReceiver<EnqueuedTask<E>>>,
     in_progress: FuturesUnordered<TaskInProgress<E>>,
     on_empty_fulfillers: Vec<oneshot::Sender<()>>,
-    reaper: Rc<RefCell<Box<dyn TaskReaper<E>>>>,
+    reaper: Arc<Mutex<Box<dyn TaskReaper<E>>>>,
 }
 
 impl<E> TaskSet<E>
@@ -82,7 +80,7 @@ where
             enqueued: Some(receiver),
             in_progress: FuturesUnordered::new(),
             on_empty_fulfillers: vec![],
-            reaper: Rc::new(RefCell::new(reaper)),
+            reaper: Arc::new(Mutex::new(reaper)),
         };
 
         // If the FuturesUnordered ever gets empty, its stream will terminate, which
@@ -170,13 +168,13 @@ where
                         in_progress.push(TaskInProgress::Terminate(Some(r)));
                     }
                     Poll::Ready(Some(EnqueuedTask::Task(f))) => {
-                        let reaper = Rc::downgrade(reaper);
+                        let reaper = Arc::downgrade(reaper);
                         in_progress.push(TaskInProgress::Task(Box::pin(f.map(move |r| {
                             match reaper.upgrade() {
                                 None => (), // TaskSet must have been dropped.
                                 Some(rc_reaper) => match r {
-                                    Ok(()) => rc_reaper.borrow_mut().task_succeeded(),
-                                    Err(e) => rc_reaper.borrow_mut().task_failed(e),
+                                    Ok(()) => rc_reaper.lock().unwrap().task_succeeded(),
+                                    Err(e) => rc_reaper.lock().unwrap().task_failed(e),
                                 },
                             }
                         }))));

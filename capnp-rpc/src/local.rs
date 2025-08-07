@@ -18,6 +18,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 // THE SOFTWARE.
 
+use std::sync::{Arc, Mutex};
+
 use capnp::capability::{self, Promise};
 use capnp::private::capability::{
     ClientHook, ParamsHook, PipelineHook, PipelineOp, RequestHook, ResponseHook, ResultsHook,
@@ -28,9 +30,6 @@ use capnp::{any_pointer, message};
 
 use futures::channel::oneshot;
 use futures::TryFutureExt;
-
-use std::cell::RefCell;
-use std::rc::Rc;
 
 pub trait ResultsDoneHook {
     fn add_ref(&self) -> Box<dyn ResultsDoneHook>;
@@ -172,7 +171,7 @@ struct ResultsDoneInner {
 }
 
 pub(crate) struct ResultsDone {
-    inner: Rc<ResultsDoneInner>,
+    inner: Arc<ResultsDoneInner>,
 }
 
 impl ResultsDone {
@@ -181,7 +180,7 @@ impl ResultsDone {
         cap_table: Vec<Option<Box<dyn ClientHook>>>,
     ) -> Self {
         Self {
-            inner: Rc::new(ResultsDoneInner { message, cap_table }),
+            inner: Arc::new(ResultsDoneInner { message, cap_table }),
         }
     }
 }
@@ -297,13 +296,13 @@ struct PipelineInner {
 }
 
 pub struct Pipeline {
-    inner: Rc<RefCell<PipelineInner>>,
+    inner: Arc<Mutex<PipelineInner>>,
 }
 
 impl Pipeline {
     pub fn new(results: Box<dyn ResultsDoneHook>) -> Self {
         Self {
-            inner: Rc::new(RefCell::new(PipelineInner { results })),
+            inner: Arc::new(Mutex::new(PipelineInner { results })),
         }
     }
 }
@@ -323,7 +322,8 @@ impl PipelineHook for Pipeline {
     fn get_pipelined_cap(&self, ops: &[PipelineOp]) -> Box<dyn ClientHook> {
         match self
             .inner
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .results
             .get()
             .unwrap()
@@ -339,11 +339,11 @@ pub struct Client<S>
 where
     S: capability::Server,
 {
-    inner: Rc<RefCell<S>>,
+    inner: Arc<Mutex<S>>,
 
     /// If a streaming call on this capability has returned an error,
     /// this contains a copy of that error.
-    broken_error: Rc<RefCell<Option<Error>>>,
+    broken_error: Arc<Mutex<Option<Error>>>,
 }
 
 impl<S> Client<S>
@@ -352,15 +352,15 @@ where
 {
     pub fn new(server: S) -> Self {
         Self {
-            inner: Rc::new(RefCell::new(server)),
-            broken_error: Rc::new(RefCell::new(None)),
+            inner: Arc::new(Mutex::new(server)),
+            broken_error: Arc::new(Mutex::new(None)),
         }
     }
 
-    pub fn from_rc(inner: Rc<RefCell<S>>) -> Self {
+    pub fn from_rc(inner: Arc<Mutex<S>>) -> Self {
         Self {
             inner,
-            broken_error: Rc::new(RefCell::new(None)),
+            broken_error: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -406,7 +406,7 @@ where
         results: Box<dyn ResultsHook>,
     ) -> Promise<(), Error> {
         let streaming_error = self.broken_error.clone();
-        if let Some(e) = &*streaming_error.borrow() {
+        if let Some(e) = &*streaming_error.lock().unwrap() {
             // Previous streaming call threw, so everything fails from now on.
             return Promise::err(e.clone());
         }
@@ -422,7 +422,7 @@ where
             let f = {
                 // We put this borrow_mut() inside a block to avoid a potential
                 // double borrow during f.await
-                let server = &mut *inner.borrow_mut();
+                let server = &mut *inner.lock().unwrap();
                 server.dispatch_call(
                     interface_id,
                     method_id,
@@ -432,14 +432,14 @@ where
             };
             let result = f.promise.await;
             if let (true, Err(e)) = (f.is_streaming, &result) {
-                *streaming_error.borrow_mut() = Some(e.clone());
+                *streaming_error.lock().unwrap() = Some(e.clone());
             }
             result
         })
     }
 
     fn get_ptr(&self) -> usize {
-        self.inner.as_ptr() as usize
+        std::sync::Arc::as_ptr(&self.inner) as usize
     }
 
     fn get_brand(&self) -> usize {

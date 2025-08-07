@@ -26,8 +26,8 @@ use capnp::Error;
 
 use futures::{Future, FutureExt, TryFutureExt};
 
-use std::cell::RefCell;
-use std::rc::{Rc, Weak};
+use std::rc::{Weak};
+use std::sync::{Arc, Mutex};
 
 use crate::attach::Attach;
 use crate::sender_queue::SenderQueue;
@@ -39,12 +39,12 @@ pub struct PipelineInner {
 
     promise_to_drive: futures::future::Shared<Promise<(), Error>>,
 
-    clients_to_resolve: SenderQueue<(Weak<RefCell<ClientInner>>, Vec<PipelineOp>), ()>,
+    clients_to_resolve: SenderQueue<(Weak<Mutex<ClientInner>>, Vec<PipelineOp>), ()>,
 }
 
 impl PipelineInner {
-    fn resolve(this: &Rc<RefCell<Self>>, result: Result<Box<dyn PipelineHook>, Error>) {
-        if this.borrow().redirect.is_some() {
+    fn resolve(this: &Arc<Mutex<Self>>, result: Result<Box<dyn PipelineHook>, Error>) {
+        if this.lock().unwrap().redirect.is_some() {
             // Already resolved, probably by set_pipeline().
             return;
         }
@@ -54,9 +54,9 @@ impl PipelineInner {
             Err(e) => Box::new(broken::Pipeline::new(e)),
         };
 
-        this.borrow_mut().redirect = Some(pipeline.add_ref());
+        this.lock().unwrap().redirect = Some(pipeline.add_ref());
 
-        for ((weak_client, ops), waiter) in this.borrow_mut().clients_to_resolve.drain() {
+        for ((weak_client, ops), waiter) in this.lock().unwrap().clients_to_resolve.drain() {
             if let Some(client) = weak_client.upgrade() {
                 let clienthook = pipeline.get_pipelined_cap_move(ops);
                 ClientInner::resolve(&client, Ok(clienthook));
@@ -64,12 +64,12 @@ impl PipelineInner {
             let _ = waiter.send(());
         }
 
-        this.borrow_mut().promise_to_drive = Promise::ok(()).shared();
+        this.lock().unwrap().promise_to_drive = Promise::ok(()).shared();
     }
 }
 
 pub struct PipelineInnerSender {
-    inner: Option<Weak<RefCell<PipelineInner>>>,
+    inner: Option<Weak<Mutex<PipelineInner>>>,
     resolve_on_drop: bool,
 }
 
@@ -110,12 +110,12 @@ impl PipelineInnerSender {
 }
 
 pub struct Pipeline {
-    inner: Rc<RefCell<PipelineInner>>,
+    inner: Arc<Mutex<PipelineInner>>,
 }
 
 impl Pipeline {
     pub fn new() -> (PipelineInnerSender, Self) {
-        let inner = Rc::new(RefCell::new(PipelineInner {
+        let inner = Arc::new(Mutex::new(PipelineInner {
             redirect: None,
             promise_to_drive: Promise::ok(()).shared(),
             clients_to_resolve: SenderQueue::new(),
@@ -123,7 +123,7 @@ impl Pipeline {
 
         (
             PipelineInnerSender {
-                inner: Some(Rc::downgrade(&inner)),
+                inner: Some(Arc::downgrade(&inner)),
                 resolve_on_drop: true,
             },
             Self { inner },
@@ -135,11 +135,11 @@ impl Pipeline {
         F: Future<Output = Result<(), Error>> + 'static + Unpin,
     {
         let new = Promise::from_future(
-            futures::future::try_join(self.inner.borrow_mut().promise_to_drive.clone(), promise)
+            futures::future::try_join(self.inner.lock().unwrap().promise_to_drive.clone(), promise)
                 .map_ok(|_| ()),
         )
         .shared();
-        self.inner.borrow_mut().promise_to_drive = new;
+        self.inner.lock().unwrap().promise_to_drive = new;
     }
 }
 
@@ -160,15 +160,16 @@ impl PipelineHook for Pipeline {
     }
 
     fn get_pipelined_cap_move(&self, ops: Vec<PipelineOp>) -> Box<dyn ClientHook> {
-        if let Some(p) = &self.inner.borrow().redirect {
+        if let Some(p) = &self.inner.lock().unwrap().redirect {
             return p.get_pipelined_cap_move(ops);
         }
 
         let mut queued_client = Client::new(Some(self.inner.clone()));
-        queued_client.drive(self.inner.borrow().promise_to_drive.clone());
-        let weak_queued = Rc::downgrade(&queued_client.inner);
+        queued_client.drive(self.inner.lock().unwrap().promise_to_drive.clone());
+        let weak_queued = Arc::downgrade(&queued_client.inner);
         self.inner
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .clients_to_resolve
             .push_detach((weak_queued, ops));
 
@@ -182,7 +183,7 @@ pub struct ClientInner {
 
     // The queued::PipelineInner that this client is derived from, if any. We need to hold on
     // to a reference to it so that it doesn't get canceled before the client is resolved.
-    pipeline_inner: Option<Rc<RefCell<PipelineInner>>>,
+    pipeline_inner: Option<Arc<Mutex<PipelineInner>>>,
 
     promise_to_drive: Option<futures::future::Shared<Promise<(), Error>>>,
 
@@ -202,34 +203,34 @@ pub struct ClientInner {
 }
 
 impl ClientInner {
-    pub fn resolve(state: &Rc<RefCell<Self>>, result: Result<Box<dyn ClientHook>, Error>) {
-        assert!(state.borrow().redirect.is_none());
+    pub fn resolve(state: &Arc<Mutex<Self>>, result: Result<Box<dyn ClientHook>, Error>) {
+        assert!(state.lock().unwrap().redirect.is_none());
         let client = match result {
             Ok(clienthook) => clienthook,
             Err(e) => broken::new_cap(e),
         };
-        state.borrow_mut().redirect = Some(client.add_ref());
-        for (args, waiter) in state.borrow_mut().call_forwarding_queue.drain() {
+        state.lock().unwrap().redirect = Some(client.add_ref());
+        for (args, waiter) in state.lock().unwrap().call_forwarding_queue.drain() {
             let (interface_id, method_id, params, results) = args;
             let result_promise = client.call(interface_id, method_id, params, results);
             let _ = waiter.send(result_promise);
         }
 
-        for ((), waiter) in state.borrow_mut().client_resolution_queue.drain() {
+        for ((), waiter) in state.lock().unwrap().client_resolution_queue.drain() {
             let _ = waiter.send(client.add_ref());
         }
-        state.borrow_mut().promise_to_drive.take();
-        state.borrow_mut().pipeline_inner.take();
+        state.lock().unwrap().promise_to_drive.take();
+        state.lock().unwrap().pipeline_inner.take();
     }
 }
 
 pub struct Client {
-    pub inner: Rc<RefCell<ClientInner>>,
+    pub inner: Arc<Mutex<ClientInner>>,
 }
 
 impl Client {
-    pub fn new(pipeline_inner: Option<Rc<RefCell<PipelineInner>>>) -> Self {
-        let inner = Rc::new(RefCell::new(ClientInner {
+    pub fn new(pipeline_inner: Option<Arc<Mutex<PipelineInner>>>) -> Self {
+        let inner = Arc::new(Mutex::new(ClientInner {
             promise_to_drive: None,
             pipeline_inner,
             redirect: None,
@@ -243,8 +244,8 @@ impl Client {
     where
         F: Future<Output = Result<(), Error>> + 'static,
     {
-        assert!(self.inner.borrow().promise_to_drive.is_none());
-        self.inner.borrow_mut().promise_to_drive = Some(Promise::from_future(promise).shared());
+        assert!(self.inner.lock().unwrap().promise_to_drive.is_none());
+        self.inner.lock().unwrap().promise_to_drive = Some(Promise::from_future(promise).shared());
     }
 }
 
@@ -275,21 +276,22 @@ impl ClientHook for Client {
         params: Box<dyn ParamsHook>,
         results: Box<dyn ResultsHook>,
     ) -> Promise<(), Error> {
-        if let Some(client) = &self.inner.borrow().redirect {
+        if let Some(client) = &self.inner.lock().unwrap().redirect {
             return client.call(interface_id, method_id, params, results);
         }
 
         let inner_clone = self.inner.clone();
         let promise = self
             .inner
-            .borrow_mut()
+            .lock()
+            .unwrap()
             .call_forwarding_queue
             .push((interface_id, method_id, params, results))
             .attach(inner_clone)
             .and_then(|x| x);
 
         // We need to drive `promise_to_drive` until we have a result.
-        match self.inner.borrow().promise_to_drive {
+        match self.inner.lock().unwrap().promise_to_drive {
             Some(ref p) => {
                 let p1 = p.clone();
                 Promise::from_future(async move {
@@ -310,7 +312,7 @@ impl ClientHook for Client {
     }
 
     fn get_ptr(&self) -> usize {
-        (&*self.inner.borrow()) as *const _ as usize
+        (&*self.inner.lock().unwrap()) as *const _ as usize
     }
 
     fn get_brand(&self) -> usize {
@@ -318,19 +320,19 @@ impl ClientHook for Client {
     }
 
     fn get_resolved(&self) -> Option<Box<dyn ClientHook>> {
-        match &self.inner.borrow().redirect {
+        match &self.inner.lock().unwrap().redirect {
             Some(inner) => Some(inner.clone()),
             None => None,
         }
     }
 
     fn when_more_resolved(&self) -> Option<Promise<Box<dyn ClientHook>, Error>> {
-        if let Some(client) = &self.inner.borrow().redirect {
+        if let Some(client) = &self.inner.lock().unwrap().redirect {
             return Some(Promise::ok(client.add_ref()));
         }
 
-        let promise = self.inner.borrow_mut().client_resolution_queue.push(());
-        match &self.inner.borrow().promise_to_drive {
+        let promise = self.inner.lock().unwrap().client_resolution_queue.push(());
+        match &self.inner.lock().unwrap().promise_to_drive {
             Some(p) => Some(Promise::from_future(
                 futures::future::try_join(p.clone(), promise).map_ok(|v| v.1),
             )),
